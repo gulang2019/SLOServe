@@ -1,0 +1,32 @@
+[AdmCtrlScheduler] setting ARBatchPlanner with tpots: 0.05  and hardware_params: 5.1e-05 1.69e-05 8e-08 0 0.014 max BS: 7687, fixed_bs: 0
+BatchPlanner name: ARBatchPlanner
+T = max(
+5.1e-05 * n_tokens + 1.69e-05 * n_reqs + 8e-08 * n_past_tokens + 0 * decode_steps + 0.014,
+)
+max BS: 7687
+fixed BS: 0
+continuous: 0
+[AdmCtrlScheduler] setting ARBatchPlanner with tpots: 0.05  and hardware_params: 5.1e-05 1.69e-05 8e-08 0 0.014 max BS: 7687, fixed_bs: 0
+BatchPlanner name: ARBatchPlanner
+T = max(
+5.1e-05 * n_tokens + 1.69e-05 * n_reqs + 8e-08 * n_past_tokens + 0 * decode_steps + 0.014,
+)
+max BS: 7687
+fixed BS: 0
+continuous: 0
+[AdmCtrlScheduler] setting ARBatchPlanner with tpots: 0.05  and hardware_params: 5.1e-05 1.69e-05 8e-08 0 0.014 max BS: 7687, fixed_bs: 0
+BatchPlanner name: ARBatchPlanner
+T = max(
+5.1e-05 * n_tokens + 1.69e-05 * n_reqs + 8e-08 * n_past_tokens + 0 * decode_steps + 0.014,
+)
+max BS: 7687
+fixed BS: 0
+continuous: 0
+[AdmCtrlScheduler] setting ARBatchPlanner with tpots: 0.05  and hardware_params: 5.1e-05 1.69e-05 8e-08 0 0.014 max BS: 7687, fixed_bs: 0
+BatchPlanner name: ARBatchPlanner
+T = max(
+5.1e-05 * n_tokens + 1.69e-05 * n_reqs + 8e-08 * n_past_tokens + 0 * decode_steps + 0.014,
+)
+max BS: 7687
+fixed BS: 0
+continuous: 0

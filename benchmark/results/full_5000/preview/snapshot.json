@@ -1,0 +1,116 @@
+{
+  "created_utc": "2026-11-12T22:38:31.765121+00:00",
+  "completed": 1598,
+  "expected": 2205,
+  "setups": [
+    {
+      "ttft_scale": 2.0,
+      "tpot": 0.025,
+      "datasets": [
+        "arxiv_summary",
+        "azure_chat",
+        "azure_chat_23",
+        "azure_code",
+        "azure_code_23",
+        "deepseek-r1"
+      ],
+      "stem": "ttft_2.0_tpot_0.025"
+    },
+    {
+      "ttft_scale": 2.0,
+      "tpot": 0.05,
+      "datasets": [
+        "arxiv_summary",
+        "azure_chat",
+        "azure_chat_23",
+        "azure_code",
+        "azure_code_23"
+      ],
+      "stem": "ttft_2.0_tpot_0.05"
+    },
+    {
+      "ttft_scale": 2.0,
+      "tpot": 0.1,
+      "datasets": [
+        "arxiv_summary",
+        "azure_chat",
+        "azure_chat_23",
+        "azure_code",
+        "azure_code_23"
+      ],
+      "stem": "ttft_2.0_tpot_0.1"
+    },
+    {
+      "ttft_scale": 5.0,
+      "tpot": 0.025,
+      "datasets": [
+        "arxiv_summary",
+        "azure_chat",
+        "azure_chat_23",
+        "azure_code",
+        "azure_code_23"
+      ],
+      "stem": "ttft_5.0_tpot_0.025"
+    },
+    {
+      "ttft_scale": 5.0,
+      "tpot": 0.05,
+      "datasets": [
+        "arxiv_summary",
+        "azure_chat",
+        "azure_chat_23",
+        "azure_code",
+        "azure_code_23"
+      ],
+      "stem": "ttft_5.0_tpot_0.05"
+    },
+    {
+      "ttft_scale": 5.0,
+      "tpot": 0.1,
+      "datasets": [
+        "arxiv_summary",
+        "azure_chat",
+        "azure_chat_23",
+        "azure_code",
+        "azure_code_23"
+      ],
+      "stem": "ttft_5.0_tpot_0.1"
+    },
+    {
+      "ttft_scale": 10.0,
+      "tpot": 0.025,
+      "datasets": [
+        "arxiv_summary",
+        "azure_chat",
+        "azure_chat_23",
+        "azure_code",
+        "azure_code_23"
+      ],
+      "stem": "ttft_10.0_tpot_0.025"
+    },
+    {
+      "ttft_scale": 10.0,
+      "tpot": 0.05,
+      "datasets": [
+        "arxiv_summary",
+        "azure_chat",
+        "azure_chat_23",
+        "azure_code",
+        "azure_code_23"
+      ],
+      "stem": "ttft_10.0_tpot_0.05"
+    },
+    {
+      "ttft_scale": 10.0,
+      "tpot": 0.1,
+      "datasets": [
+        "arxiv_summary",
+        "azure_chat",
+        "azure_chat_23",
+        "azure_code",
+        "azure_code_23"
+      ],
+      "stem": "ttft_10.0_tpot_0.1"
+    }
+  ]
+}

@@ -1,0 +1,400 @@
+{
+  "routing": "round_robin",
+  "config": {
+    "dataset_dir": "/home/siyuanch/workspace/SLOServe/assets/datasets",
+    "datasets": [
+      "arxiv_summary",
+      "azure_chat",
+      "azure_chat_23",
+      "azure_code",
+      "azure_code_23",
+      "deepseek-r1",
+      "reasoning"
+    ],
+    "arrival_pattern": null,
+    "schedulers": [
+      "slopacker",
+      "jitserve",
+      "qoserve",
+      "slai",
+      "vtc"
+    ],
+    "devices": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64
+    ],
+    "num_requests": 5000,
+    "batch_tokens": 4096,
+    "max_num_seqs": 256,
+    "ttft_scale": [
+      2.0,
+      5.0,
+      10.0
+    ],
+    "tpot": [
+      0.025,
+      0.05,
+      0.1
+    ],
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "hardware": "legacy",
+    "parallel_config": "legacy",
+    "profile_path": "/home/siyuanch/workspace/SLOServe/benchmark/perf_model.json",
+    "scheduler_config": null,
+    "output_dir": "benchmark/results/full_5000",
+    "workers": 8,
+    "resume": true,
+    "shortest_first": true,
+    "list_datasets": false
+  },
+  "datasets": {
+    "arxiv_summary": {
+      "arrival_pattern": "azure_chat",
+      "num_requests": 5000,
+      "batch_tokens": 111485,
+      "coefficients": {
+        "a": 0.013,
+        "b": 6.565e-05,
+        "d": 8e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 0.0
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 111485,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            6.565e-05,
+            0.0,
+            8e-08,
+            0.0,
+            0.013
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 111485,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 111485,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 111485,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 111485,
+          "running_max_req_size": 256
+        }
+      }
+    },
+    "azure_chat": {
+      "arrival_pattern": "azure_chat",
+      "num_requests": 5000,
+      "batch_tokens": 7947,
+      "coefficients": {
+        "a": 0.014,
+        "b": 5.1e-05,
+        "d": 8e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 1.69e-05
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 7947,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            5.1e-05,
+            1.69e-05,
+            8e-08,
+            0.0,
+            0.014
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 7947,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 7947,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 7947,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 7947,
+          "running_max_req_size": 256
+        }
+      }
+    },
+    "azure_chat_23": {
+      "arrival_pattern": "azure_chat_23",
+      "num_requests": 5000,
+      "batch_tokens": 7930,
+      "coefficients": {
+        "a": 0.014,
+        "b": 5.55e-05,
+        "d": 9e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 0.0
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 7930,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            5.55e-05,
+            0.0,
+            9e-08,
+            0.0,
+            0.014
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 7930,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 7930,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 7930,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 7930,
+          "running_max_req_size": 256
+        }
+      }
+    },
+    "azure_code": {
+      "arrival_pattern": "azure_code",
+      "num_requests": 5000,
+      "batch_tokens": 7687,
+      "coefficients": {
+        "a": 0.014,
+        "b": 5.1e-05,
+        "d": 8e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 1.69e-05
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 7687,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            5.1e-05,
+            1.69e-05,
+            8e-08,
+            0.0,
+            0.014
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 7687,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 7687,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 7687,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 7687,
+          "running_max_req_size": 256
+        }
+      }
+    },
+    "azure_code_23": {
+      "arrival_pattern": "azure_code_23",
+      "num_requests": 5000,
+      "batch_tokens": 7437,
+      "coefficients": {
+        "a": 0.014,
+        "b": 5.1e-05,
+        "d": 8e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 1.69e-05
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 7437,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            5.1e-05,
+            1.69e-05,
+            8e-08,
+            0.0,
+            0.014
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 7437,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 7437,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 7437,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 7437,
+          "running_max_req_size": 256
+        }
+      }
+    },
+    "deepseek-r1": {
+      "arrival_pattern": "azure_chat",
+      "num_requests": 5000,
+      "batch_tokens": 4123,
+      "coefficients": {
+        "a": 0.014,
+        "b": 5.1e-05,
+        "d": 8e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 1.69e-05
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 4123,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            5.1e-05,
+            1.69e-05,
+            8e-08,
+            0.0,
+            0.014
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 4123,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 4123,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 4123,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 4123,
+          "running_max_req_size": 256
+        }
+      }
+    },
+    "reasoning": {
+      "arrival_pattern": "azure_chat",
+      "num_requests": 1000,
+      "batch_tokens": 4096,
+      "coefficients": {
+        "a": 0.014,
+        "b": 5.1e-05,
+        "d": 8e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 1.69e-05
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 4096,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            5.1e-05,
+            1.69e-05,
+            8e-08,
+            0.0,
+            0.014
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 4096,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 4096,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 4096,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 4096,
+          "running_max_req_size": 256
+        }
+      }
+    }
+  },
+  "slo_setups": [
+    {
+      "ttft_scale": 2.0,
+      "tpot": 0.025,
+      "plot_dir": "ttft_2.0_tpot_0.025"
+    },
+    {
+      "ttft_scale": 2.0,
+      "tpot": 0.05,
+      "plot_dir": "ttft_2.0_tpot_0.05"
+    },
+    {
+      "ttft_scale": 2.0,
+      "tpot": 0.1,
+      "plot_dir": "ttft_2.0_tpot_0.1"
+    },
+    {
+      "ttft_scale": 5.0,
+      "tpot": 0.025,
+      "plot_dir": "ttft_5.0_tpot_0.025"
+    },
+    {
+      "ttft_scale": 5.0,
+      "tpot": 0.05,
+      "plot_dir": "ttft_5.0_tpot_0.05"
+    },
+    {
+      "ttft_scale": 5.0,
+      "tpot": 0.1,
+      "plot_dir": "ttft_5.0_tpot_0.1"
+    },
+    {
+      "ttft_scale": 10.0,
+      "tpot": 0.025,
+      "plot_dir": "ttft_10.0_tpot_0.025"
+    },
+    {
+      "ttft_scale": 10.0,
+      "tpot": 0.05,
+      "plot_dir": "ttft_10.0_tpot_0.05"
+    },
+    {
+      "ttft_scale": 10.0,
+      "tpot": 0.1,
+      "plot_dir": "ttft_10.0_tpot_0.1"
+    }
+  ],
+  "resumed_completed": 1599,
+  "pending_jobs": 606
+}

@@ -1,0 +1,272 @@
+{
+  "routing": "round_robin",
+  "config": {
+    "dataset_dir": "/home/siyuanch/workspace/SLOServe/assets/datasets",
+    "datasets": [
+      "azure_chat",
+      "azure_code",
+      "sharegpt_chat",
+      "arxiv_summary"
+    ],
+    "arrival_pattern": null,
+    "schedulers": [
+      "slopacker",
+      "jitserve",
+      "qoserve",
+      "slai",
+      "vtc",
+      "serialbatch"
+    ],
+    "devices": [
+      4,
+      8,
+      16
+    ],
+    "num_requests": 1000,
+    "batch_tokens": 4096,
+    "max_num_seqs": 256,
+    "ttft_scale": [
+      5.0
+    ],
+    "tpot": [
+      0.05
+    ],
+    "model": "Qwen/Qwen2.5-7B-Instruct",
+    "hardware": "legacy",
+    "parallel_config": "legacy",
+    "profile_path": "/home/siyuanch/workspace/SLOServe/benchmark/perf_model.json",
+    "scheduler_config": null,
+    "output_dir": "benchmark/results/serialbatch_compare",
+    "workers": 12,
+    "resume": false,
+    "shortest_first": true,
+    "list_datasets": false
+  },
+  "datasets": {
+    "azure_chat": {
+      "arrival_pattern": "azure_chat",
+      "num_requests": 1000,
+      "batch_tokens": 7947,
+      "coefficients": {
+        "a": 0.014,
+        "b": 5.1e-05,
+        "d": 8e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 1.69e-05
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 7947,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            5.1e-05,
+            1.69e-05,
+            8e-08,
+            0.0,
+            0.014
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 7947,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 7947,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 7947,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 7947,
+          "running_max_req_size": 256
+        },
+        "serialbatch": {
+          "max_batch_tokens": 7947,
+          "max_num_seqs": 256,
+          "coefficients": {
+            "a": 0.014,
+            "b": 5.1e-05,
+            "d": 8e-08,
+            "e": 0.0,
+            "f": 0.0,
+            "g": 1.69e-05
+          }
+        }
+      }
+    },
+    "azure_code": {
+      "arrival_pattern": "azure_code",
+      "num_requests": 1000,
+      "batch_tokens": 7687,
+      "coefficients": {
+        "a": 0.014,
+        "b": 5.1e-05,
+        "d": 8e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 1.69e-05
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 7687,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            5.1e-05,
+            1.69e-05,
+            8e-08,
+            0.0,
+            0.014
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 7687,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 7687,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 7687,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 7687,
+          "running_max_req_size": 256
+        },
+        "serialbatch": {
+          "max_batch_tokens": 7687,
+          "max_num_seqs": 256,
+          "coefficients": {
+            "a": 0.014,
+            "b": 5.1e-05,
+            "d": 8e-08,
+            "e": 0.0,
+            "f": 0.0,
+            "g": 1.69e-05
+          }
+        }
+      }
+    },
+    "sharegpt_chat": {
+      "arrival_pattern": "azure_chat",
+      "num_requests": 1000,
+      "batch_tokens": 5692,
+      "coefficients": {
+        "a": 0.014,
+        "b": 5.1e-05,
+        "d": 8e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 1.69e-05
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 5692,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            5.1e-05,
+            1.69e-05,
+            8e-08,
+            0.0,
+            0.014
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 5692,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 5692,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 5692,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 5692,
+          "running_max_req_size": 256
+        },
+        "serialbatch": {
+          "max_batch_tokens": 5692,
+          "max_num_seqs": 256,
+          "coefficients": {
+            "a": 0.014,
+            "b": 5.1e-05,
+            "d": 8e-08,
+            "e": 0.0,
+            "f": 0.0,
+            "g": 1.69e-05
+          }
+        }
+      }
+    },
+    "arxiv_summary": {
+      "arrival_pattern": "azure_chat",
+      "num_requests": 1000,
+      "batch_tokens": 58947,
+      "coefficients": {
+        "a": 0.013,
+        "b": 6.565e-05,
+        "d": 8e-08,
+        "e": 0.0,
+        "f": 0.0,
+        "g": 0.0
+      },
+      "scheduler_kwargs": {
+        "slopacker": {
+          "max_batch_tokens": 58947,
+          "max_num_seqs": 256,
+          "hardware_params": [
+            6.565e-05,
+            0.0,
+            8e-08,
+            0.0,
+            0.013
+          ]
+        },
+        "jitserve": {
+          "max_num_batched_tokens": 58947,
+          "max_num_seqs": 256
+        },
+        "qoserve": {
+          "chunk_size": 58947,
+          "max_num_seqs": 256
+        },
+        "slai": {
+          "token_budget": 58947,
+          "max_num_seqs": 256
+        },
+        "vtc": {
+          "batch_max_tokens": 58947,
+          "running_max_req_size": 256
+        },
+        "serialbatch": {
+          "max_batch_tokens": 58947,
+          "max_num_seqs": 256,
+          "coefficients": {
+            "a": 0.013,
+            "b": 6.565e-05,
+            "d": 8e-08,
+            "e": 0.0,
+            "f": 0.0,
+            "g": 0.0
+          }
+        }
+      }
+    }
+  },
+  "slo_setups": [
+    {
+      "ttft_scale": 5.0,
+      "tpot": 0.05,
+      "plot_dir": "."
+    }
+  ],
+  "resumed_completed": 0,
+  "pending_jobs": 72
+}
