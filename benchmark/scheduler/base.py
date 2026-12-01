@@ -24,21 +24,23 @@ class Progress:
 class Scheduler(ABC):
     """Adapters own native state; the simulator owns its separate history.
 
-    Requests arrive once, at clock.now. schedule() reserves one batch without
-    advancing token progress. Advance the clock before on_batch_complete().
-    KV capacity is unlimited and requests are retained until completion.
+    schedule() proposes one batch without advancing token progress. The memory
+    policy may run only a subset of it (on_batch_complete with fewer requests, each
+    with its proposed tokens; the rest go to _on_dropped), drop it (cancel), or preempt a
+    request (preempt_request). A preempted request leaves the scheduler and may
+    be added again later under the same id with its new progress.
+    Advance the clock before on_batch_complete().
     """
 
     def __init__(self, clock: Clock):
         self.clock = clock
         self._requests: dict[int, Progress] = {}
-        self._seen: set[int] = set()
         self._pending: tuple[tuple[int, int], ...] | None = None
         self._scheduled_at: float | None = None
 
     def add_request(self, req_id: int, req: Request) -> None:
-        if req_id in self._seen:
-            raise ValueError(f"Request {req_id} was already added")
+        if req_id in self._requests:
+            raise ValueError(f"Request {req_id} is already active")
         if req.context_len < 1 or req.output_len < 1:
             raise ValueError("context_len and output_len must be positive")
         cached = req.cached_len or 0
@@ -56,7 +58,6 @@ class Scheduler(ABC):
         except Exception:
             del self._requests[req_id]
             raise
-        self._seen.add(req_id)
 
     def schedule(self) -> Batch:
         if self._pending is not None:
@@ -80,11 +81,36 @@ class Scheduler(ABC):
         self._scheduled_at = self.clock.now
         return batch
 
+    def preempt_request(self, req_id: int) -> None:
+        """Forget req_id, also when it is part of the outstanding proposal."""
+        if req_id not in self._requests:
+            raise ValueError(f"Request {req_id} is not active")
+        del self._requests[req_id]
+        if self._pending is not None:
+            self._pending = tuple(item for item in self._pending if item[0] != req_id)
+        self._preempt_request(req_id)
+
+    def cancel(self) -> None:
+        """Drop the outstanding proposal; nothing ran."""
+        if self._pending is None:
+            raise RuntimeError("No outstanding batch to cancel")
+        dropped = [req_id for req_id, _ in self._pending]
+        self._pending = None
+        self._scheduled_at = None
+        if dropped:
+            self._on_dropped(dropped)
+
     def on_batch_complete(self, batch: Batch, start: float, end: float) -> None:
-        if self._pending is None or tuple(batch.n_scheduled_tokens) != self._pending:
+        if self._pending is None:
             raise RuntimeError("Completion must match the outstanding batch")
+        proposed = dict(self._pending)
+        for req_id, n in batch.n_scheduled_tokens:
+            if req_id not in proposed or n != proposed.pop(req_id):
+                raise RuntimeError("Completion must be a subset of the outstanding batch")
         if start != self._scheduled_at or not math.isfinite(end) or end <= start or self.clock.now != end:
             raise ValueError("Advance clock.now to the finite batch end before completion")
+        if proposed:
+            self._on_dropped(list(proposed))
         self._on_batch_complete(batch, start, end)
         for req_id, n in batch.n_scheduled_tokens:
             progress = self._requests[req_id]
@@ -102,3 +128,10 @@ class Scheduler(ABC):
 
     @abstractmethod
     def _on_batch_complete(self, batch: Batch, start: float, end: float) -> None: ...
+
+    def _preempt_request(self, req_id: int) -> None:
+        raise NotImplementedError(f"{type(self).__name__} does not support preemption")
+
+    def _on_dropped(self, req_ids: list[int]) -> None:
+        """Proposed requests that did not run; adapters with native state must undo it."""
+        raise NotImplementedError(f"{type(self).__name__} does not support partial batches")

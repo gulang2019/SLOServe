@@ -1,109 +1,594 @@
+import bisect
 import math 
 from dataclasses import dataclass, field
 from numbers import Integral
-from typing import Any
+from typing import Any, Callable
+import heapq 
 
-from .struct import Request, Batch, Clock
+from .struct import Request, Batch, Clock, RequestInstance, BenchmarkConfig
 from .scheduler import Scheduler, create_scheduler
 from .perf_model import PerfModel
 from .dataset import load_dataset
-@dataclass 
-class BenchmarkConfig: 
-    length_pattern: str
-    arrival_pattern: str 
-    request_range: tuple[int,int] | None
-    n_device: int | None
-    
-    hardware: str
-    model: str
-    parallel_config: str 
-    
-    scheduler_type: str
-    scheduler_kwargs: dict[str, Any]
-    perf_model_kwargs: dict[str, Any] = field(default_factory=dict)
-    ttft_scale: float = 5.0
-    tpot: float = 0.05
+from .memory import Admission, MemManager, PagedKVCache
+from .policies import POLICIES
+
+class PriorityQueue:
+    def __init__(self, objs: list[Any], key: Callable | None):
+        self.Q = [(key(obj), i, obj) for i, obj in enumerate(objs)]
+        heapq.heapify(self.Q)
+        self._id = len(self.Q)
+        self.key = key
+    def pop(self):
+        key, _, obj = heapq.heappop(self.Q)
+        return key, obj
+    def push(self, obj, key: Any = None):
+        heapq.heappush(self.Q, (self.key(obj) if key is None else key, self._id, obj))
+        self._id += 1
+    def top(self): 
+        return (self.Q[0][0], self.Q[0][-1])
+    def __len__(self):
+        return len(self.Q)
 
 
-@dataclass 
-class RequestInstance:
-    _id: int
-    req: Request 
-    n_completed_tokens: int = 0
-    history: list[tuple[float, int]] = field(default_factory = list)
-    
-    def __post_init__(self):
-        self.n_completed_tokens = self.req.cached_len or 0
-    
-    @property
-    def arrival(self): return self.req.arrival 
-    
-    def commit(self, t: float, n: int):
-        self.n_completed_tokens += n
-        self.history.append((t, n)) 
-
-    def is_finsihed(self):
-        return self.n_completed_tokens >= (self.req.context_len + self.req.output_len - 1)
-    
-    def stats(self):
-        acc = self.req.cached_len or 0
-        lateness = - math.inf
-        for t, n in self.history:
-            acc += n
-            if acc >= self.req.context_len + self.req.thinking_len:
-                deadline = (acc - self.req.context_len) * self.req.tpot + self.req.ttft + self.req.arrival
-                lateness = max(lateness, t - deadline)
-        assert acc == self.req.context_len + self.req.output_len - 1
-        return lateness > 0, lateness
-            
+def _chain(head: Request):
+    req = head
+    while req is not None:
+        yield req
+        req = req.next_req[1] if req.next_req else None
 
 
-def run(clock: Clock, reqs: list[Request], scheduler: Scheduler, perf_model: PerfModel):
-    if not reqs:
-        return {'violation_rate': 0.0, 'max_lateness': -math.inf}
-    if any(a.arrival > b.arrival for a, b in zip(reqs, reqs[1:])):
+# Fixed log bins for per-call histograms (context tokens, solo processing seconds) kept in run stats.
+CTX_EDGES = [10 ** (3 + i / 10) for i in range(34)]      # 1k .. 2M tokens
+PROC_EDGES = [10 ** (-2 + i / 5) for i in range(36)]     # 10 ms .. 1e5 s
+
+
+def _histogram(xs, edges) -> list[int]:
+    counts = [0] * (len(edges) + 1)  # [below, bins..., above]
+    for x in xs:
+        counts[bisect.bisect_right(edges, x)] += 1
+    return counts
+
+
+def solo_time(req: Request, perf_model) -> float:
+    """Processing time of a call alone on the GPU: whole prompt, then one step per output token."""
+    ctx, out = req.context_len, req.output_len
+    t = perf_model([(0, ctx)])
+    return t + (out - 1) * perf_model([(ctx, 1)]) if out > 1 else t
+
+
+def _quantile(xs: list[float], q: float) -> float:
+    xs = sorted(xs)
+    return xs[min(len(xs) - 1, int(q * len(xs)))] if xs else math.nan
+
+
+def run(clock: Clock, heads: list[Request],
+        scheduler: Scheduler, perf_model: PerfModel,
+        mem_manager: MemManager | None = None, *,
+        concurrency: int | None = None):
+    """Simulate request chains until every request finishes.
+
+    heads are first requests of chains linked by next_req = (gap_s, next). With
+    concurrency=None each head arrives at its own arrival time (open loop);
+    otherwise `concurrency` chains run at once and a finished chain starts the
+    next head (closed loop). A follow-up arrives gap_s after its parent ends.
+    Without a mem_manager every request gets its own KV and memory never binds.
+
+    Closed-loop metrics cover the steady state only: requests of chains started
+    from the pool (not the first `concurrency`) that arrive before the pool
+    runs out, i.e. while all `concurrency` chains are active.
+    """
+    if mem_manager is None:
+        block_size = 16
+        n_blocks = sum(math.ceil((r.context_len + r.output_len) / block_size)
+                       for head in heads for r in _chain(head))
+        mem_manager = POLICIES['fcfs'](PagedKVCache(clock, block_size, num_blocks=max(1, n_blocks),
+                                                    kv_bytes_per_token=1, c2g_bandwidth=1.0), perf_model)
+    if concurrency is None and any(a.arrival > b.arrival for a, b in zip(heads, heads[1:])):
         raise ValueError('Requests must be ordered by arrival')
-    i = 0
+    mem = mem_manager.mem
+    total = 0
+    for head in heads:
+        for req in _chain(head):
+            total += 1
+            if mem.n_blocks_for(req.context_len + req.output_len) > mem.num_blocks:
+                raise ValueError('A request needs more KV blocks than the GPU holds')
+    if not total:
+        return {'n_requests': 0, 'violation_rate': 0.0, 'max_lateness': -math.inf}
+    Q = PriorityQueue([], None)                    # (arrival time) -> Request
+    pool = list(reversed(heads))
+    if concurrency is None:
+        for head in heads:
+            Q.push(head, head.arrival)
+        pool = []
+    else:
+        for _ in range(min(concurrency, len(pool))):
+            head = pool.pop()
+            head.arrival = clock.now
+            Q.push(head, clock.now)
+    measured: set[int] = set()           # id(Request) of steady-state chains
+    window = [None, None]                # steady-state start / end times
+    weighted = {'running': 0.0, 'held_blocks': 0.0, 'time': 0.0}
+
+    def release(head):
+        if window[0] is None:
+            window[0] = clock.now
+        if window[1] is None:
+            measured.update(id(r) for r in _chain(head))
+        head.arrival = clock.now
+        Q.push(head, clock.now)
+        if not pool and window[1] is None:
+            window[1] = clock.now
+    waiting_reqs: dict[int, RequestInstance] = {}
+    pending_kv_reqs = PriorityQueue([], None)      # (ready time) -> RequestInstance
     running_reqs: dict[int, RequestInstance] = {}
     finished_reqs: list[RequestInstance] = []
-    while len(finished_reqs) < len(reqs):
-        if not running_reqs and i < len(reqs):
-            clock.now = max(clock.now, reqs[i].arrival)
+    n_steps = 0
+    # Admission can only change after an arrival or after memory is released
+    # (finish, preemption): running keys only shrink and blocked waiters keep theirs.
+    dirty = [True]
 
-        while i < len(reqs) and reqs[i].arrival <= clock.now:
-            req_instance = RequestInstance(_id = i, req = reqs[i])
-            scheduler.add_request(i, reqs[i])
-            running_reqs[i] = req_instance
-            i += 1 
+    preempted_calls = []                 # (KV tokens held, solo processing time) per preemption
 
-        batch: Batch = scheduler.schedule()
+    def preempt(rid):
+        dirty[0] = True
+        inst = running_reqs.pop(rid)
+        preempted_calls.append((inst.n_completed_tokens, solo_time(inst.req, perf_model)))
+        scheduler.preempt_request(rid)
+        inst.preempt(clock.now)
+        waiting_reqs[rid] = inst
+
+    def start(inst):
+        running_reqs[inst._id] = inst
+        mem.commit(inst)
+        scheduler.add_request(inst._id, inst.as_request())
+        progress = getattr(scheduler, '_requests', None)  # duck-typed test schedulers have none
+        assert progress is None or progress[inst._id].remaining == inst.total_tokens - inst.n_completed_tokens
+
+    i = 0
+    while len(finished_reqs) < total:
+        while len(Q) and Q.top()[0] <= clock.now:
+            _, req = Q.pop()
+            waiting_reqs[i] = RequestInstance(i, req)
+            i += 1
+            dirty[0] = True
+
+        adm = Admission([], [], clock.now, [])
+        if dirty[0] and waiting_reqs:
+            adm = mem_manager.admit(waiting_reqs, running_reqs)
+        dirty[0] = False
+        for rid in adm.preempted:
+            assert rid in running_reqs
+            preempt(rid)
+        for rid in adm.admitted:
+            start(waiting_reqs.pop(rid))
+        for rid in adm.admitted_pending_kv:
+            pending_kv_reqs.push(waiting_reqs.pop(rid), adm.ready_at)
+        while len(pending_kv_reqs) and pending_kv_reqs.top()[0] <= clock.now:
+            start(pending_kv_reqs.pop()[1])
+
+        batch = Batch([])
+        if running_reqs:
+            proposal: Batch = scheduler.schedule()
+            allocation = mem_manager.allocate(proposal, running_reqs)
+            batch = allocation.batch
+            for rid in allocation.preempted:
+                assert rid in running_reqs and rid not in dict(batch.n_scheduled_tokens)
+                preempt(rid)
+            if not batch.n_scheduled_tokens:
+                scheduler.cancel()
+
         if not batch.n_scheduled_tokens:
-            raise RuntimeError('Scheduler returned no work with active requests')
+            events = [q.top()[0] for q in (Q, pending_kv_reqs) if len(q)]
+            if not events:
+                if running_reqs:
+                    continue  # memory was freed by preemption; retry admission
+                raise RuntimeError(f'Deadlock: {len(waiting_reqs)} waiting requests cannot be admitted')
+            clock.now = max(clock.now, min(events))
+            continue
+
         batch_perf_model = []
         for req_id, n in batch.n_scheduled_tokens:
             batch_perf_model.append((running_reqs[req_id].n_completed_tokens, n))
-        start = clock.now 
+        start_time = clock.now
         elapsed = perf_model(batch_perf_model)
         if not math.isfinite(elapsed) or elapsed <= 0:
             raise ValueError('Batch execution time must be finite and positive')
+        if window[0] is not None and window[1] is None:
+            weighted['running'] += len(running_reqs) * elapsed
+            weighted['held_blocks'] += (mem.num_blocks - mem.n_available) * elapsed
+            weighted['time'] += elapsed
         clock.now += elapsed
-        scheduler.on_batch_complete(batch, start, clock.now)
+        n_steps += 1
+        scheduler.on_batch_complete(batch, start_time, clock.now)
         for req_id, n in batch.n_scheduled_tokens:
-            req = running_reqs[req_id]
-            req.commit(clock.now, n)
-            if req.is_finsihed():
+            inst = running_reqs[req_id]
+            inst.commit(clock.now, n)
+            mem.commit(inst)
+            if inst.is_finsihed():
+                inst.finish_time = clock.now
+                mem_manager.free(inst)
+                dirty[0] = True
                 running_reqs.pop(req_id)
-                finished_reqs.append(req)
-    violation_count = 0
-    max_lateness = - math.inf 
-    for req in finished_reqs: 
-        is_violation, lateness = req.stats()
-        max_lateness = max(lateness, max_lateness)
-        violation_count += is_violation
-    violation_rate = violation_count / len(reqs)
+                finished_reqs.append(inst)
+                if inst.req.next_req:
+                    gap, next_req = inst.req.next_req
+                    next_req.arrival = clock.now + gap
+                    Q.push(next_req, next_req.arrival)
+                elif pool:
+                    release(pool.pop())
+    steady = [inst for inst in finished_reqs
+              if id(inst.req) in measured and inst.arrival < (window[1] if window[1] is not None else math.inf)]
+    # size quartiles call the perf model, so only closed-loop (trace) runs compute them
+    stats = summarize(steady or finished_reqs, mem, clock.now, n_steps,
+                      perf_model if concurrency is not None else None)
+    stats.update(turn_stats(heads, finished_reqs, {id(inst.req) for inst in steady} if steady else None))
+    if window[0] is not None and window[1] is not None and window[1] > window[0]:
+        # every turn (any chain) whose user message arrives in the steady window
+        starts = {id(h) for h in heads} | {id(i.req.next_req[1]) for i in finished_reqs
+                                           if i.req.next_req and i.req.next_gap_kind == 'human'}
+        n = sum(1 for i in finished_reqs if id(i.req) in starts and window[0] <= i.arrival < window[1])
+        stats.update(steady_window_s=window[1] - window[0], turn_throughput_per_h=3600 * n / (window[1] - window[0]))
+    if concurrency is not None:  # trace runs: who gets preempted, against all calls
+        calls = steady or finished_reqs
+        stats.update(preempt_ctx_hist=_histogram([c for c, _ in preempted_calls], CTX_EDGES),
+                     preempt_proc_hist=_histogram([p for _, p in preempted_calls], PROC_EDGES),
+                     call_ctx_hist=_histogram([i.req.context_len for i in calls], CTX_EDGES),
+                     call_proc_hist=_histogram([solo_time(i.req, perf_model) for i in calls], PROC_EDGES))
+    t = weighted['time']
+    stats.update(n_requests_total=len(finished_reqs), steady_state=bool(steady),
+                 mean_running=weighted['running'] / t if t else math.nan,
+                 mean_held_kv_fraction=weighted['held_blocks'] / (t * mem.num_blocks) if t else math.nan)
+    return stats
+
+import enum
+
+class EventType(enum.Enum): 
+    ARRIVAL = 1
+    KV_READY = 2
+    BATCH_FINISH = 3
+
+@dataclass
+class Event:
+    t: float 
+    _type: EventType
+    payload: any
+    eid: int = -1
+
+@dataclass 
+class EngineState:
+    eid: int 
+    queue_length: int
+    total_prefill_toks_in_q: int
+    avail_kv_toks: int
+
+@dataclass 
+class EngineOutput:
+    completed_requests: list[RequestInstance]
+    engine_state: EngineState
+
+@dataclass 
+class Engine:
+    eid: int 
+    clock: Clock
+
+    perf_model: PerfModel
+    scheduler: Scheduler
+    mem_manager: MemManager # the engines share a global tier KV memory
+    waiting_reqs: dict[int, RequestInstance] = field(default_factory=dict)
+    pending_kv_reqs: PriorityQueue = field(default_factory=lambda :PriorityQueue([], None))       # (ready time) -> RequestInstance
+    running_reqs: dict[int, RequestInstance] = field(default_factory=dict)
+    finished_reqs: list[RequestInstance] = field(default_factory=list)
+    sleep_t: float = 0.01
+    busy: bool = False
+    dirty: bool = True 
+
+    def _start(self,inst):
+        self.running_reqs[inst._id] = inst
+        self.mem_manager.mem.commit(inst)
+        self.scheduler.add_request(inst._id, inst.as_request())
+
+    def _preempt(self, rid):
+        inst = self.running_reqs.pop(rid)
+        self.scheduler.preempt_request(rid)
+        inst.preempt(self.clock.now)
+        self.waiting_reqs[rid] = inst
+
+    def on_event(self, e: Event) -> list[Event]:
+        assert e.eid == self.eid
+        if e._type == EventType.ARRIVAL:
+            self.waiting_reqs[e.payload._id] = e.payload
+            self.dirty = True 
+        # we need a new batch 
+        rets = []
+        if e._type == EventType.BATCH_FINISH:
+            self.busy = False
+            batch = e.payload
+            self.scheduler.on_batch_complete(batch, batch.start_time, self.clock.now)
+            finished_reqs = []
+            for req_id, n in batch.n_scheduled_tokens:
+                inst = self.running_reqs[req_id]
+                inst.commit(self.clock.now, n)
+                self.mem_manager.mem.commit(inst)
+                if inst.is_finsihed():
+                    finished_reqs.append(inst)
+                    inst.finish_time = self.clock.now
+                    self.mem_manager.free(inst)
+                    inst._hashes = None  # finished requests are kept for stats; drop the per-block hashes (GBs per run)
+                    self.running_reqs.pop(req_id)
+                    self.dirty = True
+            rets.append(Event(e.t, EventType.BATCH_FINISH,
+                               EngineOutput(
+                                   finished_reqs,
+                                   EngineState(
+                                       self.eid,
+                                       len(self.waiting_reqs),
+                                       sum(r.req.context_len - r.n_completed_tokens for r in self.waiting_reqs.values()),
+                                       # free KV not yet promised to locally queued requests (may be negative)
+                                       self.mem_manager.mem.n_available * self.mem_manager.mem.block_size
+                                       - sum(r.total_tokens for r in self.waiting_reqs.values())
+                                   )
+                               ), -1))
+        if self.busy:
+            return rets
+        # try allocate memory to new requests, if any 
+        if self.dirty and self.waiting_reqs: 
+            adm = self.mem_manager.admit(self.waiting_reqs, self.running_reqs)
+            for rid in adm.preempted:
+                assert rid in self.running_reqs
+                self._preempt(rid)
+            for rid in adm.admitted:
+                self._start(self.waiting_reqs.pop(rid))
+            for rid in adm.admitted_pending_kv:
+                self.pending_kv_reqs.push(self.waiting_reqs.pop(rid), adm.ready_at)
+                rets.append(Event(adm.ready_at, EventType.KV_READY, None, self.eid))
+            self.dirty = False
+
+        # start request that are ready
+        while len(self.pending_kv_reqs) and self.pending_kv_reqs.top()[0] <= self.clock.now:
+            self._start(self.pending_kv_reqs.pop()[1])
+
+        if self.running_reqs:
+            proposal: Batch = self.scheduler.schedule()
+            allocation = self.mem_manager.allocate(proposal, self.running_reqs)
+            batch = allocation.batch
+            for rid in allocation.preempted:
+                assert rid in self.running_reqs and rid not in dict(batch.n_scheduled_tokens)
+                self._preempt(rid)
+                self.dirty = True 
+            if not batch.n_scheduled_tokens:
+                # memory is held by requests still loading KV (not preemptible); their KV_READY wakes the engine
+                assert len(self.pending_kv_reqs), f'engine {self.eid}: empty batch with nothing to wake it'
+                self.scheduler.cancel()
+                return rets
+            batch_perf_model = []
+            for req_id, n in batch.n_scheduled_tokens:
+                batch_perf_model.append((self.running_reqs[req_id].n_completed_tokens, n))
+            elapsed = self.perf_model(batch_perf_model)
+            if not math.isfinite(elapsed):
+                raise ValueError('Batch execution time must be finite')
+            batch.start_time = e.t
+            self.busy = True
+            rets.append(Event(e.t + elapsed, EventType.BATCH_FINISH, batch, self.eid))
+        return rets
+
+
+@dataclass(kw_only=True)
+class Dispatcher:
+    waiting_pool: list[RequestInstance] = field(default_factory=list)
+    engine_states: list[EngineState] = field(default_factory=list)  # filled by run_event_loop
+    i: int = 0
+    prev_len: dict[int, int] = field(default_factory=dict)  # id(Request) -> previous call's context + output
+
+    def on_event(self, e: Event):
+        rets = []
+        if e._type == EventType.ARRIVAL:
+            req = e.payload
+            self.waiting_pool.append(RequestInstance(self.i, req))
+            self.i += 1
+            
+
+        elif e._type == EventType.BATCH_FINISH:
+            engine_output = e.payload
+            self.engine_states[engine_output.engine_state.eid] = engine_output.engine_state
+            for req in engine_output.completed_requests:
+                if req.req.next_req:
+                    gap, next_req = req.req.next_req
+                    next_req.arrival = req.finish_time + gap
+                    self.prev_len[id(next_req)] = req.req.context_len + req.req.output_len
+                    rets.append(Event(next_req.arrival, EventType.ARRIVAL, next_req, -1))
+        if len(self.waiting_pool):
+            placements = self.__call__()
+            for req, eid in placements:
+                self.waiting_pool.remove(req)
+                rets.append(Event(e.t, EventType.ARRIVAL, req, eid))
+        return rets
+
+def run_event_loop(heads: list[Request], clock: Clock, dispatcher: Dispatcher, engines: list[Engine]):    
+    Q = PriorityQueue([Event(req.arrival, EventType.ARRIVAL, req) for req in heads],
+                           lambda e: e.t)
+    dispatcher.engine_states = [EngineState(eng.eid, 0, 0, eng.mem_manager.mem.num_blocks * eng.mem_manager.mem.block_size)
+                                for eng in engines]
+    total = sum(1 for head in heads for _ in _chain(head))
+    finished_reqs = []
+    while len(Q):
+        clock.now, e = Q.pop()
+        assert isinstance(e, Event)
+        if e.eid == -1: 
+            for _e in dispatcher.on_event(e):
+                Q.push(_e)
+        else: 
+            for _e in engines[e.eid].on_event(e):
+                Q.push(_e)
+        if e._type == EventType.BATCH_FINISH and e.eid == -1:
+            finished_reqs.extend(e.payload.completed_requests)
+    assert len(finished_reqs) == total, f'{total - len(finished_reqs)} requests never finished'
+    # process the finished_reqs to generate per-turn and per call stats
+    return finished_reqs
+
+@dataclass
+class RRDispatcher(Dispatcher):
+    n_eng: int
+    idx: int = 0
+
+    def __call__(self):
+        res = []
+        for req in self.waiting_pool:
+            res.append((req, self.idx))
+            self.idx = (self.idx + 1) % self.n_eng
+        return res
+
+
+@dataclass
+class SessionCentricDispatcher(Dispatcher):
+    n_eng: int
+    idx: int = 0
+    session_map: dict = field(default_factory=dict)
+
+    def __call__(self):
+        res = []
+        for req in self.waiting_pool:
+            if req.req.session_id not in self.session_map:
+                self.session_map[req.req.session_id] = self.idx
+                self.idx = (self.idx + 1) % self.n_eng
+            res.append((req, self.session_map[req.req.session_id]))
+        return res
+
+@dataclass
+class PullBasedDispatcher(Dispatcher):
+    perf_model: PerfModel
+    fitting_policy: str # first_fit, best_fit, worst_fit
+    sorting_policy: str # fcfs, smf, sjf, joint
+    est_cache: dict[int, float] = field(default_factory=dict)  # request id -> solo time estimate
+    session_cache: dict[int, int] = field(default_factory = dict)
+
+    def __post_init__(self):
+        if self.fitting_policy not in ('first_fit', 'best_fit', 'worst_fit', 'sticky_worst_fit'):
+            raise ValueError(f'unknown fitting_policy {self.fitting_policy!r}')
+        if self.sorting_policy not in ('fcfs', 'smf', 'sjf', 'joint'):
+            raise ValueError(f'unknown sorting_policy {self.sorting_policy!r}')
+
+    def _est_latency(self, req: RequestInstance):
+        """Solo time: prefill past the previous call's prefix (kept in the shared tier), then decode."""
+        if req._id not in self.est_cache:
+            cached = min(self.prev_len.get(id(req.req), 0), req.req.context_len - 1)
+            t = self.perf_model([(cached, req.req.context_len - cached)])
+            median_ctx_len = req.req.context_len + req.req.output_len // 2
+            decode_steps = req.total_tokens - req.req.context_len
+            if decode_steps > 0:
+                t += decode_steps * self.perf_model([(median_ctx_len, 1)])
+            self.est_cache[req._id] = t
+        return self.est_cache[req._id]
+
+    def __call__(self):
+        res = []
+        if self.sorting_policy == 'smf':
+            self.waiting_pool = sorted(self.waiting_pool,
+                                       key = lambda req: req.total_tokens)
+        elif self.sorting_policy == 'sjf':
+            self.waiting_pool = sorted(self.waiting_pool, 
+                key = lambda req: self._est_latency(req))
+        elif self.sorting_policy == 'joint':
+            self.waiting_pool = sorted(self.waiting_pool, key = lambda req: req.total_tokens * self._est_latency(req))
+        for req in self.waiting_pool:
+            fits = [s for s in self.engine_states if s.avail_kv_toks >= req.total_tokens]
+            if not fits:
+                break  # FCFS: head-of-line blocking; SMF: nothing larger fits either
+            if self.fitting_policy == 'first_fit':
+                s = fits[0]
+            elif self.fitting_policy == 'best_fit':
+                s = min(fits, key=lambda s: s.avail_kv_toks)
+            elif self.fitting_policy == 'worst_fit':
+                s = max(fits, key=lambda s: s.avail_kv_toks) 
+            elif self.fitting_policy == 'sticky_worst_fit':
+                eid = self.session_cache.get(req.session_id, None)
+                s = max(fits, key=lambda s: math.inf if s.eid == eid else s.avail_kv_toks)
+            # book the placement now so later requests in this round see it (the next report overwrites)
+            s.avail_kv_toks -= req.total_tokens
+            s.queue_length += 1
+            s.total_prefill_toks_in_q += req.req.context_len - req.n_completed_tokens
+            self.session_cache[req.session_id] = s.eid
+            res.append((req, s.eid))
+        return res
+
+def turn_stats(heads: list[Request], finished: list[RequestInstance], include: set[int] | None) -> dict:
+    """Human-visible turn latency: user message -> last output before the next user message.
+
+    A turn starts at a chain head or after a 'human' gap and runs through the
+    calls joined by 'tool' gaps, so it includes the recorded tool waits inside
+    the turn. Turns are kept when their first call is in `include` (ids of
+    requests; None keeps all).
+    """
+    done = {id(inst.req): inst for inst in finished}
+    starts = list(heads)
+    starts += [inst.req.next_req[1] for inst in finished if inst.req.next_req and inst.req.next_gap_kind == 'human']
+    turn, llm = [], []
+    for first in starts:
+        if (include is not None and id(first) not in include) or id(first) not in done:
+            continue
+        req, t_llm = first, 0.0
+        while True:
+            inst = done[id(req)]
+            t_llm += inst.finish_time - inst.arrival
+            if not req.next_req or req.next_gap_kind == 'human':
+                break
+            req = req.next_req[1]
+        turn.append(inst.finish_time - done[id(first)].arrival)
+        llm.append(t_llm)
+    if not turn:
+        return {'n_turns': 0}
+    return {'n_turns': len(turn),
+            'mean_turn_latency': math.fsum(turn) / len(turn),
+            'p50_turn_latency': _quantile(turn, 0.50),
+            'p90_turn_latency': _quantile(turn, 0.90),
+            'p99_turn_latency': _quantile(turn, 0.99),
+            'mean_turn_llm': math.fsum(llm) / len(llm),
+            'p99_turn_llm': _quantile(llm, 0.99)}
+
+
+def summarize(finished: list[RequestInstance], mem, makespan: float, n_steps: int, perf_model=None) -> dict:
+    """Headline: per-call latency = LLM latency + the tool wait after the call.
+
+    Calls are also grouped into quartiles of their intrinsic size, (context +
+    output) x solo processing time, to show which sizes a policy favours.
+    """
+    llm = [inst.finish_time - inst.arrival for inst in finished]
+    call = [lat + (inst.req.next_req[0] if inst.req.next_gap_kind == 'tool' else 0.0)
+            for lat, inst in zip(llm, finished)]
+    by_size = {}
+    if perf_model is not None:
+        def size(inst):
+            return (inst.req.context_len + inst.req.output_len) * solo_time(inst.req, perf_model)
+        order = sorted(range(len(finished)), key=lambda j: size(finished[j]))
+        for qi in range(4):
+            idx = order[qi * len(order) // 4:(qi + 1) * len(order) // 4]
+            vals = [call[j] for j in idx]
+            if vals:
+                by_size[f'mean_call_latency_q{qi + 1}'] = math.fsum(vals) / len(vals)
+                by_size[f'p99_call_latency_q{qi + 1}'] = _quantile(vals, 0.99)
+    slo = [inst.stats() for inst in finished]
+    useful = sum(inst.total_tokens - (inst.n_first_hit or 0) for inst in finished)
+    computed = sum(inst.n_computed for inst in finished)
+    s = mem.stats
     return {
-        'violation_rate': violation_rate, 
-        'max_lateness': max_lateness
+        'n_requests': len(finished),
+        'mean_call_latency': math.fsum(call) / len(call),
+        'p50_call_latency': _quantile(call, 0.50),
+        'p90_call_latency': _quantile(call, 0.90),
+        'p99_call_latency': _quantile(call, 0.99),
+        'mean_llm_latency': math.fsum(llm) / len(llm),
+        'p99_llm_latency': _quantile(llm, 0.99),
+        'violation_rate': sum(v for v, _ in slo) / len(finished),
+        'max_lateness': max(late for _, late in slo),
+        'n_preemptions': sum(inst.n_preemptions for inst in finished),
+        'recomputed_tokens': computed - useful,
+        'computed_tokens': computed,
+        'gpu_hit_rate': s.gpu_hit_tokens / s.admitted_tokens if s.admitted_tokens else 0.0,
+        'cpu_hit_rate': s.cpu_hit_tokens / s.admitted_tokens if s.admitted_tokens else 0.0,
+        'loaded_gb': s.loaded_bytes / 1e9,
+        'makespan': makespan,
+        'n_steps': n_steps,
+        'throughput_tok_s': computed / makespan if makespan else 0.0,
+        **by_size,
     }
 
     

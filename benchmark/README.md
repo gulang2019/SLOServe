@@ -1,5 +1,8 @@
 # Simulation scheduler adapters
 
+For the KV-memory and routing policy simulator on coding-agent traces (TraceLab),
+including dataset setup, see [docs/memory_routing.md](docs/memory_routing.md).
+
 The adapters execute the scheduling code checked into `3rdparty/` (JITServe,
 QoServe, SLAI, VTC) and the SLOPacker C++ planner in `csrc/`. Model execution is
 replaced by the simulator's latency model. They require Python 3.10+ and NumPy;

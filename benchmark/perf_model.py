@@ -1,4 +1,11 @@
-"""Batch latency in seconds: a + sum(g + b*c + d*p + e*c*p + f*c*c)."""
+"""Batch latency in seconds: a + sum(g + b*c + d*p + e*c*p + f*c*c).
+
+Optional profile fields (measured profiles, benchmark/profiling/):
+  h             cost per cached token of a prefill request (c > 1); decode
+                requests (c == 1) keep d. Defaults to d.
+  split_mixed   a batch with both prefill and decode requests runs as two passes
+                (prefill pass + decode pass), each paying a. Defaults to false.
+"""
 
 import json
 import math
@@ -28,7 +35,10 @@ class PerfModel:
         tasks = profiles.get(model, profiles['default'])
         profile = tasks.get(task, tasks['default'])
         self.coefficients = {name: float(profile[name]) for name in COEFFICIENT_NAMES}
-        if not all(math.isfinite(value) for value in self.coefficients.values()):
+        self.h = float(profile.get('h', self.coefficients['d']))
+        self.split_mixed = bool(profile.get('split_mixed', False))
+        self.source = profile.get('source')
+        if not all(math.isfinite(value) for value in [*self.coefficients.values(), self.h]):
             raise ValueError('Performance coefficients must be finite')
 
     def __call__(self, batch: list[tuple[int, int]]) -> float:
@@ -36,13 +46,16 @@ class PerfModel:
         if not batch:
             return 0.0
         a, b, d, e, f, g = (self.coefficients[name] for name in COEFFICIENT_NAMES)
-        terms = []
+        terms, kinds = [], set()
         for past, current in batch:
             if not isinstance(past, Integral) or not isinstance(current, Integral) or past < 0 or current < 1:
                 raise ValueError('Each scheduled request needs integer past >= 0 and current > 0')
             past, current = int(past), int(current)
-            terms.append(g + b * current + d * past + e * current * past + f * current * current)
-        elapsed = a + math.fsum(terms)
+            per_cached = d if current == 1 else self.h
+            kinds.add(current == 1)
+            terms.append(g + b * current + per_cached * past + e * current * past + f * current * current)
+        passes = 2 if self.split_mixed and len(kinds) == 2 else 1
+        elapsed = a * passes + math.fsum(terms)
         if not math.isfinite(elapsed) or elapsed <= 0:
             raise ValueError('Predicted batch time must be finite and positive')
         return elapsed
