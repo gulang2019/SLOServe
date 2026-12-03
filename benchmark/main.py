@@ -281,6 +281,7 @@ class Engine:
     sleep_t: float = 0.01
     busy: bool = False
     dirty: bool = True 
+    busy_s: float = 0.0  # GPU time spent executing batches
 
     def _start(self,inst):
         self.running_reqs[inst._id] = inst
@@ -314,6 +315,7 @@ class Engine:
                     inst.finish_time = self.clock.now
                     self.mem_manager.free(inst)
                     inst._hashes = None  # finished requests are kept for stats; drop the per-block hashes (GBs per run)
+                    inst.history = []    # one entry per step; only main.run's SLO stats read it, not this loop
                     self.running_reqs.pop(req_id)
                     self.dirty = True
             rets.append(Event(e.t, EventType.BATCH_FINISH,
@@ -368,6 +370,7 @@ class Engine:
                 raise ValueError('Batch execution time must be finite')
             batch.start_time = e.t
             self.busy = True
+            self.busy_s += elapsed
             rets.append(Event(e.t + elapsed, EventType.BATCH_FINISH, batch, self.eid))
         return rets
 
@@ -403,15 +406,23 @@ class Dispatcher:
                 rets.append(Event(e.t, EventType.ARRIVAL, req, eid))
         return rets
 
-def run_event_loop(heads: list[Request], clock: Clock, dispatcher: Dispatcher, engines: list[Engine]):    
+def run_event_loop(heads: list[Request], clock: Clock, dispatcher: Dispatcher, engines: list[Engine],
+                   on_tick: Callable | None = None, tick_s: float = 60.0):
+    """Run to completion. on_tick(t, Q, finished) samples the state every tick_s seconds of simulated time."""
     Q = PriorityQueue([Event(req.arrival, EventType.ARRIVAL, req) for req in heads],
                            lambda e: e.t)
+    next_tick = 0.0
     dispatcher.engine_states = [EngineState(eng.eid, 0, 0, eng.mem_manager.mem.num_blocks * eng.mem_manager.mem.block_size)
                                 for eng in engines]
     total = sum(1 for head in heads for _ in _chain(head))
     finished_reqs = []
     while len(Q):
-        clock.now, e = Q.pop()
+        t, e = Q.pop()
+        while on_tick is not None and next_tick <= t:
+            clock.now = next_tick
+            on_tick(next_tick, Q, finished_reqs)
+            next_tick += tick_s
+        clock.now = t
         assert isinstance(e, Event)
         if e.eid == -1: 
             for _e in dispatcher.on_event(e):
@@ -457,41 +468,89 @@ class SessionCentricDispatcher(Dispatcher):
 class PullBasedDispatcher(Dispatcher):
     perf_model: PerfModel
     fitting_policy: str # first_fit, best_fit, worst_fit
-    sorting_policy: str # fcfs, smf, sjf, joint
-    est_cache: dict[int, float] = field(default_factory=dict)  # request id -> solo time estimate
+    sorting_policy: str # fcfs, smf, sjf, joint, las
+    est_cache: dict[int, float] = field(default_factory=dict)  # id(Request) -> solo time estimate
+    turn_cache: dict[int, float] = field(default_factory=dict)  # request id -> time left in its turn
     session_cache: dict[int, int] = field(default_factory = dict)
+    back_filling: bool = False
 
     def __post_init__(self):
         if self.fitting_policy not in ('first_fit', 'best_fit', 'worst_fit', 'sticky_worst_fit'):
             raise ValueError(f'unknown fitting_policy {self.fitting_policy!r}')
-        if self.sorting_policy not in ('fcfs', 'smf', 'sjf', 'joint'):
+        if self.sorting_policy not in ('fcfs', 'smf', 'sjf', 'joint', 'srtf', 'las', 'server_filling'):
             raise ValueError(f'unknown sorting_policy {self.sorting_policy!r}')
 
-    def _est_latency(self, req: RequestInstance):
-        """Solo time: prefill past the previous call's prefix (kept in the shared tier), then decode."""
-        if req._id not in self.est_cache:
-            cached = min(self.prev_len.get(id(req.req), 0), req.req.context_len - 1)
-            t = self.perf_model([(cached, req.req.context_len - cached)])
-            median_ctx_len = req.req.context_len + req.req.output_len // 2
-            decode_steps = req.total_tokens - req.req.context_len
+    def _est_latency(self, r: Request, prev_len: int | None = None):
+        """Solo time: prefill past the previous call's prefix (kept in the shared tier), then decode.
+
+        prev_len is the previous call's context + output; None looks it up for a call that has arrived."""
+        if id(r) not in self.est_cache:
+            if prev_len is None:
+                prev_len = self.prev_len.get(id(r), 0)
+            cached = min(prev_len, r.context_len - 1)
+            t = self.perf_model([(cached, r.context_len - cached)])
+            median_ctx_len = r.context_len + r.output_len // 2
+            decode_steps = r.output_len - 1
             if decode_steps > 0:
                 t += decode_steps * self.perf_model([(median_ctx_len, 1)])
-            self.est_cache[req._id] = t
-        return self.est_cache[req._id]
+            self.est_cache[id(r)] = t
+        return self.est_cache[id(r)]
+
+    def _est_turn_latency(self, req: RequestInstance):
+        """Human-visible time left in this call's turn: solo times of this call and the calls after it that are
+        joined by tool gaps, plus those gaps."""
+        if req._id not in self.turn_cache:
+            r = req.req
+            t = self._est_latency(r)
+            while r.next_gap_kind == 'tool':
+                gap, nxt = r.next_req
+                t += gap + self._est_latency(nxt, r.context_len + r.output_len)
+                r = nxt
+            self.turn_cache[req._id] = t
+        return self.turn_cache[req._id]
 
     def __call__(self):
         res = []
+        n_pfx = len(self.waiting_pool)
         if self.sorting_policy == 'smf':
             self.waiting_pool = sorted(self.waiting_pool,
                                        key = lambda req: req.total_tokens)
         elif self.sorting_policy == 'sjf':
             self.waiting_pool = sorted(self.waiting_pool, 
-                key = lambda req: self._est_latency(req))
+                key = lambda req: self._est_latency(req.req))
         elif self.sorting_policy == 'joint':
-            self.waiting_pool = sorted(self.waiting_pool, key = lambda req: req.total_tokens * self._est_latency(req))
-        for req in self.waiting_pool:
+            self.waiting_pool = sorted(self.waiting_pool, 
+                           key = lambda req: (req.req.call_id + 1) * req.total_tokens)
+        elif self.sorting_policy == 'srtf':
+            self.waiting_pool = sorted(self.waiting_pool, 
+                key = lambda req: self._est_turn_latency(req))
+        elif self.sorting_policy == 'las':
+            self.waiting_pool = sorted(self.waiting_pool, 
+                key = lambda req: req.req.call_id)
+        elif self.sorting_policy == 'server_filling':
+            self.waiting_pool = sorted(self.waiting_pool, 
+                key = lambda req: (req.req.call_id + 1) * req.total_tokens)
+            n_pfx = 0
+            free_tks = sum(s.avail_kv_toks for s in self.engine_states)
+            while n_pfx < len(self.waiting_pool) and free_tks >= 0:
+                free_tks -= self.waiting_pool[n_pfx].total_tokens
+                n_pfx += 1
+            self.waiting_pool = sorted(self.waiting_pool[:n_pfx], key = lambda req: req.total_tokens, reverse = True)\
+                + self.waiting_pool[n_pfx:]
+        elif self.sorting_policy == 'backfill':
+            n_pfx = 0
+            free_tks = sum(s.avail_kv_toks for s in self.engine_states)
+            while n_pfx < len(self.waiting_pool) and free_tks >= 0:
+                free_tks -= self.waiting_pool[n_pfx].total_tokens
+                n_pfx += 1
+            self.waiting_pool = sorted(self.waiting_pool[:n_pfx], key = lambda req: req.total_tokens, reverse = True)\
+                + self.waiting_pool[n_pfx:]
+                
+        for i, req in enumerate(self.waiting_pool):
             fits = [s for s in self.engine_states if s.avail_kv_toks >= req.total_tokens]
             if not fits:
+                if self.back_filling or (self.sorting_policy in ('server_filling', 'backfill') and i < n_pfx):
+                    continue
                 break  # FCFS: head-of-line blocking; SMF: nothing larger fits either
             if self.fitting_policy == 'first_fit':
                 s = fits[0]
@@ -585,6 +644,8 @@ def summarize(finished: list[RequestInstance], mem, makespan: float, n_steps: in
         'gpu_hit_rate': s.gpu_hit_tokens / s.admitted_tokens if s.admitted_tokens else 0.0,
         'cpu_hit_rate': s.cpu_hit_tokens / s.admitted_tokens if s.admitted_tokens else 0.0,
         'loaded_gb': s.loaded_bytes / 1e9,
+        'cpu_missed_tokens': s.cpu_missed_tokens,
+        'cpu_hit_tokens': s.cpu_hit_tokens,
         'makespan': makespan,
         'n_steps': n_steps,
         'throughput_tok_s': computed / makespan if makespan else 0.0,

@@ -59,6 +59,7 @@ class LoadReport:
     sessions_dropped_subagents: int = 0   # parents or child-like sessions (exclude_subagents)
     sessions_dropped_compaction: int = 0  # any input drop below compaction_ratio (exclude_compaction)
     rounds_dropped_sessions: int = 0      # rounds in sessions dropped by the two filters
+    sessions_dropped_model: int = 0       # Copilot: sessions using any other model (copilot.py)
 
 
 class Segment:
@@ -250,7 +251,6 @@ def load_tracelab(path: str | Path = DEFAULT_PATH, *, provider: str = 'codex',
         raise ValueError('split_wait_s must be positive and compaction_ratio in (0, 1)')
     report = LoadReport()
     heads: list[Request] = []
-    uid = 0
     sessions, meta = _read_rounds(Path(path), provider)
     involved = _subagent_sessions(meta, provider) if exclude_subagents else set()
     for session_id, rows in sorted(sessions.items()):
@@ -273,41 +273,52 @@ def load_tracelab(path: str | Path = DEFAULT_PATH, *, provider: str = 'codex',
                 continue
             r.reasoning_tokens = min(r.reasoning_tokens, r.output_tokens)
             rounds.append(r)
-        # Split at long human waits; each piece keeps the gap to its next round.
-        pieces: list[list[tuple[Round, float]]] = []
-        current: list[tuple[Round, float]] = []
-        for prev, r in zip([None] + rounds[:-1], rounds):
-            gap = 0.0
-            if prev is not None and prev.last_output is not None and r.input_ready is not None:
-                gap = max(0.0, r.input_ready - prev.last_output)
-            if prev is not None and r.kind == 'user_message' and gap > split_wait_s:
-                pieces.append(current)
-                current = []
-                report.splits += 1
-            current.append((r, gap))
-        if current:
-            pieces.append(current)
-        for piece in pieces:
-            seg_rounds = [r for r, _ in piece]
-            if max_context is not None and max(r.input_tokens + r.output_tokens for r in seg_rounds) > max_context:
-                report.dropped_segments_context += 1
-                continue
-            uid += 1
-            segment = Segment(uid, seg_rounds, compaction_ratio)
-            report.compactions += segment.compactions
-            report.truncations += segment.truncations
-            reqs = [Request(arrival=0.0, cached_len=0, context_len=r.input_tokens,
-                            output_len=r.output_tokens, ttft=ttft, tpot=tpot,
-                            thinking_len=r.reasoning_tokens, session_id=session_id,
-                            segment=segment, round_in_segment=i)
-                    for i, r in enumerate(seg_rounds)]
-            for i in range(len(reqs) - 1):
-                gap, kind = piece[i + 1][1], piece[i + 1][0].kind
-                reqs[i].next_req = (gap, reqs[i + 1])
-                reqs[i].next_gap_kind = 'human' if kind == 'user_message' else 'tool'
-            heads.append(reqs[0])
-            report.segments += 1
-            report.requests += len(reqs)
+        for head in session_chains(session_id, rounds, report, split_wait_s=split_wait_s,
+                                   compaction_ratio=compaction_ratio, max_context=max_context,
+                                   ttft=ttft, tpot=tpot):
+            heads.append(head)
             if max_segments is not None and report.segments >= max_segments:
                 return heads, report
     return heads, report
+
+
+def session_chains(session_id: str, rounds: list[Round], report: LoadReport, *,
+                   split_wait_s: float, compaction_ratio: float, max_context: int | None,
+                   ttft: float, tpot: float):
+    """Yield the head Request of each segment of one session's ordered rounds."""
+    # Split at long human waits; each piece keeps the gap to its next round.
+    pieces: list[list[tuple[Round, float]]] = []
+    current: list[tuple[Round, float]] = []
+    for prev, r in zip([None] + rounds[:-1], rounds):
+        gap = 0.0
+        if prev is not None and prev.last_output is not None and r.input_ready is not None:
+            gap = max(0.0, r.input_ready - prev.last_output)
+        if prev is not None and r.kind == 'user_message' and gap > split_wait_s:
+            pieces.append(current)
+            current = []
+            report.splits += 1
+        current.append((r, gap))
+    if current:
+        pieces.append(current)
+    for piece in pieces:
+        seg_rounds = [r for r, _ in piece]
+        if max_context is not None and max(r.input_tokens + r.output_tokens for r in seg_rounds) > max_context:
+            report.dropped_segments_context += 1
+            continue
+        report.segments += 1  # also the segment's uid: unique within one load
+        segment = Segment(report.segments, seg_rounds, compaction_ratio)
+        report.compactions += segment.compactions
+        report.truncations += segment.truncations
+        reqs = [Request(arrival=0.0, cached_len=0, context_len=r.input_tokens,
+                        output_len=r.output_tokens, ttft=ttft, tpot=tpot,
+                        thinking_len=r.reasoning_tokens, session_id=session_id,
+                        segment=segment, round_in_segment=i)
+                for i, r in enumerate(seg_rounds)]
+        reqs[0].call_id = 0
+        for i in range(len(reqs) - 1):
+            gap, kind = piece[i + 1][1], piece[i + 1][0].kind
+            reqs[i].next_req = (gap, reqs[i + 1])
+            reqs[i].next_gap_kind = 'human' if kind == 'user_message' else 'tool'
+            reqs[i + 1].call_id = 0 if kind == 'user_message' else reqs[i].call_id + 1
+        report.requests += len(reqs)
+        yield reqs[0]

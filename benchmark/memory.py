@@ -2,17 +2,20 @@
 
 Mechanism (PagedKVCache): fixed GPU blocks; a prefix cache keyed by chained
 block hashes (equal hash => equal prefix, as in vLLM v1); freed blocks keep
-their hash and sit in an LRU queue until evicted. The CPU tier is infinite:
-every full block is written through to it, so a GPU miss on a block computed
-before is a CPU hit that costs a transfer over the CPU->GPU link.
+their hash and sit in an LRU queue until evicted. Every full block is
+written through to the CPU tier (CpuTier, infinite unless given a capacity),
+so a GPU miss on a block still in host memory is a CPU hit that costs a
+transfer over the CPU->GPU link; one evicted from host memory is recomputed.
 
 Policy (MemManager subclasses): decide which waiting requests are admitted
 and which running requests are preempted. Policies call the mechanism only.
 """
 
+import heapq
 import math
+import random
 from abc import ABC, abstractmethod
-from collections import OrderedDict
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Mapping
 
@@ -37,7 +40,115 @@ class KVStats:
     admitted_tokens: int = 0  # prompt tokens at admission (context' of each admission)
     gpu_hit_tokens: int = 0
     cpu_hit_tokens: int = 0   # hits served by a CPU->GPU load
+    cpu_missed_tokens: int = 0  # computed before, in neither GPU nor CPU at admission: recomputed
+    new_tokens: int = 0         # never computed before
     loaded_bytes: int = 0
+
+
+class CpuTier:
+    """Host KV tier, shared by the caches of one host: write-through, LRU eviction of leaf blocks.
+
+    capacity_blocks None is infinite. Block hashes are chained, so a block is
+    usable only with its whole prefix: only leaves (blocks with no cached child)
+    are evicted, least recently used first, so a session loses its KV from the
+    tail and keeps a usable head. A block is used when written or hit.
+
+    release(owner) marks a finished segment: its blocks stay until evicted
+    (an infinite tier only counts them) and no longer count as reusable.
+    """
+
+    def __init__(self, clock: Clock, capacity_blocks: int | None = None):
+        if capacity_blocks is not None and capacity_blocks < 1:
+            raise ValueError('capacity_blocks must be positive or None')
+        self.clock, self.capacity = clock, capacity_blocks
+        self._last: dict = {}        # hash -> last use time, for cached blocks
+        self._parent: dict = {}      # hash -> cached parent hash or None
+        self._children: dict = {}    # hash -> number of cached children
+        self._owner: dict = {}       # hash -> owner key (the segment), finite tier only
+        self._owner_hashes = defaultdict(list)  # owner key -> hashes it wrote
+        self.owner_blocks = Counter()  # owner key -> cached blocks
+        self._dead: set = set()      # released owners
+        self.n_dead = 0              # cached blocks of released owners (counted, not stored, if infinite)
+        self._n_dropped = 0          # released blocks an infinite tier stopped storing
+        self._leaves: list = []      # heap of (last use, seq, hash), stale entries skipped
+        self._seq = 0
+        self.ever: set = set()       # every hash ever written: a reusable block not cached is a miss
+        self.n_evicted = 0
+        # one tuple per admission: (time, admitted, GPU hit, CPU hit, missed, tokens before the missed run)
+        self.admissions: list[tuple[float, int, int, int, int, int]] = []
+
+    def __contains__(self, h) -> bool:
+        return h in self._last
+
+    def __len__(self) -> int:
+        """Blocks in host memory."""
+        return len(self._last) + self._n_dropped
+
+    def _push_leaf(self, h) -> None:
+        heapq.heappush(self._leaves, (self._last[h], self._seq, h))
+        self._seq += 1
+
+    def touch(self, hashes) -> None:
+        if self.capacity is None:
+            return
+        now = self.clock.now
+        for h in hashes:
+            if h in self._last:
+                self._last[h] = now
+                if not self._children[h]:
+                    self._push_leaf(h)
+
+    def write(self, h, parent, owner) -> None:
+        self.ever.add(h)
+        if h in self._last:
+            self.touch((h,))
+            return
+        self._last[h] = self.clock.now
+        self._owner_hashes[owner].append(h)
+        self.owner_blocks[owner] += 1
+        if self.capacity is None:
+            return
+        self._children[h] = 0
+        self._parent[h] = parent if parent in self._last else None
+        if self._parent[h] is not None:
+            self._children[parent] += 1
+        self._owner[h] = owner
+        self._push_leaf(h)
+        while len(self._last) > self.capacity:
+            self._evict()
+
+    def release(self, owner) -> None:
+        """The owner (a segment) has finished: its blocks are never reused."""
+        if owner in self._dead:
+            return
+        self._dead.add(owner)
+        hashes = self._owner_hashes.pop(owner, [])
+        self.ever.difference_update(hashes)
+        self.n_dead += self.owner_blocks[owner]
+        if self.capacity is None:
+            for h in hashes:
+                if self._last.pop(h, None) is not None:
+                    self._n_dropped += 1
+            del self.owner_blocks[owner]
+
+    def _evict(self) -> None:
+        while True:
+            t, _, h = heapq.heappop(self._leaves)
+            if self._last.get(h) == t and not self._children[h]:
+                break
+        del self._last[h], self._children[h]
+        parent = self._parent.pop(h)
+        owner = self._owner.pop(h)
+        self.owner_blocks[owner] -= 1
+        if not self.owner_blocks[owner]:
+            del self.owner_blocks[owner]
+        if owner in self._dead:
+            self.n_dead -= 1
+        if parent is not None:
+            self._children[parent] -= 1
+            if not self._children[parent]:
+                self._push_leaf(parent)
+        self.n_evicted += 1
 
 
 @dataclass
@@ -52,13 +163,18 @@ class PagedKVCache:
     # chunk by chunk in allocate (vLLM v1 style; out-of-memory during prefill).
     prompt_chunk_tokens: int | None = None
     stats: KVStats = field(default_factory=KVStats)
-    cpu_tier: set | None = None  # pass one set to several caches to share the host tier (each keeps its own link)
+    cpu_tier: CpuTier | None = None  # pass one tier to several caches to share host memory (each keeps its own link)
+    # Probability that an admission finds none of its CPU-only prefix (it is recomputed and
+    # written back), so the CPU token hit rate is about 1 - cpu_miss_rate. Drawn once per
+    # (request, admission), deterministic in cpu_miss_seed.
+    cpu_miss_rate: float = 0.0
+    cpu_miss_seed: int = 0
 
     def __post_init__(self) -> None:
         self._free_blocks = [KVCacheBlock(idx=i) for i in range(self.num_blocks)]
         self._cached: dict = {}                           # hash -> block (GPU prefix cache)
         self._evictable: OrderedDict = OrderedDict()      # block idx -> block, LRU first
-        self._cpu: set = set() if self.cpu_tier is None else self.cpu_tier  # hashes in host memory (infinite)
+        self._cpu = CpuTier(self.clock) if self.cpu_tier is None else self.cpu_tier
         self._c2g_link = Link(self.clock, self.c2g_bandwidth)
 
     # ---- queries -------------------------------------------------------
@@ -112,6 +228,8 @@ class PagedKVCache:
         max_hit_blocks = (context - 1) // self.block_size  # leave the last prompt token to compute
         gpu, cpu = self.prefix_hit(inst)
         gpu, cpu = min(gpu, max_hit_blocks), min(cpu, max_hit_blocks)
+        if cpu > gpu and self._cpu_lost(inst):
+            cpu = gpu
         hashes = inst.hashes(self.block_size)
         hit_blocks = [self._cached[h] for h in hashes[:gpu]]
         reclaimed = sum(1 for b in hit_blocks if b.reference_cnt == 0)
@@ -119,6 +237,12 @@ class PagedKVCache:
             min(context, cpu * self.block_size + self.prompt_chunk_tokens)
         n_new = self.n_blocks_for(reserve) - gpu
         return context, gpu, cpu, hit_blocks, reclaimed, n_new
+
+    def _cpu_lost(self, inst: RequestInstance) -> bool:
+        if not self.cpu_miss_rate:
+            return False
+        draw = random.Random(hash((self.cpu_miss_seed, inst._id, inst.n_preemptions))).random()
+        return draw < self.cpu_miss_rate
 
     def admission_shortfall(self, inst: RequestInstance) -> int:
         """Blocks missing to admit inst now (<= 0: it fits)."""
@@ -144,6 +268,16 @@ class PagedKVCache:
         self.stats.admitted_tokens += context
         self.stats.gpu_hit_tokens += gpu * self.block_size
         self.stats.cpu_hit_tokens += (cpu - gpu) * self.block_size
+        hashes = inst.hashes(self.block_size)
+        ever, max_hit = cpu, (context - 1) // self.block_size  # computed-before prefix, as far as it can hit
+        while ever < max_hit and hashes[ever] in self._cpu.ever:
+            ever += 1
+        missed = (ever - cpu) * self.block_size
+        self.stats.cpu_missed_tokens += missed
+        self.stats.new_tokens += context - ever * self.block_size
+        self._cpu.touch(hashes[:cpu])
+        self._cpu.admissions.append((self.clock.now, context, gpu * self.block_size,
+                                     (cpu - gpu) * self.block_size, missed, cpu * self.block_size))
         return True, cpu * self.block_size, (cpu - gpu) * self.block_size
 
     def load(self, n_tokens: int) -> float:
@@ -166,9 +300,10 @@ class PagedKVCache:
         """Publish newly completed full blocks to the GPU prefix cache and the CPU tier."""
         hashes = inst.hashes(self.block_size)
         full = min(inst.n_completed_tokens // self.block_size, len(hashes), len(inst.blocks))
+        owner = id(inst.req.segment) if inst.req.segment is not None else None
         for i in range(inst.n_registered_blocks, full):
             block, h = inst.blocks[i], hashes[i]
-            self._cpu.add(h)  # write-through; host memory is infinite
+            self._cpu.write(h, hashes[i - 1] if i else None, owner)  # write-through
             if h not in self._cached:
                 block._hash = h
                 self._cached[h] = block

@@ -28,17 +28,17 @@ from pathlib import Path
 from .main import (_chain, _quantile, run_event_loop, turn_stats, Engine, RRDispatcher,
                    SessionCentricDispatcher, PullBasedDispatcher)
 from .mem_sweep import (A100_KV_GB, BLOCK_SIZE, C2G_BANDWIDTH, DATASETS, KV_BYTES_PER_TOKEN,
-                        MAX_BATCH_TOKENS, MAX_NUM_SEQS, MODEL)
-from .memory import PagedKVCache
+                        MAX_BATCH_TOKENS, MAX_NUM_SEQS, MODEL, load_workload)
+from .memory import CpuTier, PagedKVCache
 from .perf_model import PerfModel
 from .policies import POLICIES
 from .scheduler.greedy import GreedyScheduler
 from .struct import Clock
-from .tracelab import load_tracelab
 
 N_SERVERS = 8
 KV_GB = [20.0, 40.0, A100_KV_GB, 120.0]
-RATES = {'codex': [10, 20, 30, 40, 50, 60], 'claude_v0': [10, 20, 30, 40, 50, 60]}  # segments / h / GPU
+RATES = {'codex': [10, 20, 30, 40, 50, 60], 'claude_v0': [10, 20, 30, 40, 50, 60],  # segments / h / GPU
+         'copilot': [20, 40, 60, 80, 100, 120]}  # Copilot saturates near 85 / h / GPU (closed loop, A100 pool)
 SEEDS = [0, 1, 2]
 ARRIVAL_H, WARMUP_H = 4.0, 0.5
 DISPATCHERS = {
@@ -52,6 +52,11 @@ DISPATCHERS = {
     'swf_smf': lambda n, perf: PullBasedDispatcher(perf_model=perf, fitting_policy='sticky_worst_fit', sorting_policy='smf'),
     'swf_sjf': lambda n, perf: PullBasedDispatcher(perf_model=perf, fitting_policy='sticky_worst_fit', sorting_policy='sjf'),
     'swf_joint': lambda n, perf: PullBasedDispatcher(perf_model=perf, fitting_policy='sticky_worst_fit', sorting_policy='joint'),
+    'wf_srtf': lambda n, perf: PullBasedDispatcher(perf_model=perf, fitting_policy='worst_fit', sorting_policy='srtf'),
+    'wf_las': lambda n, perf: PullBasedDispatcher(perf_model=perf, fitting_policy='worst_fit', sorting_policy='las'),
+    'wf_las': lambda n, perf: PullBasedDispatcher(perf_model=perf, fitting_policy='worst_fit', sorting_policy='las'),
+    'wf_sf': lambda n, perf: PullBasedDispatcher(perf_model=perf, fitting_policy='worst_fit', sorting_policy='server_filling'),
+    'swf_srtf': lambda n, perf: PullBasedDispatcher(perf_model=perf, fitting_policy='sticky_worst_fit', sorting_policy='srtf'),
 }
 
 _heads = {}
@@ -59,7 +64,7 @@ _heads = {}
 
 def _init(datasets):
     for name in datasets:
-        _heads[name] = load_tracelab(**DATASETS[name])[0]
+        _heads[name] = load_workload(name)[0]
 
 
 def num_blocks(kv_gb):
@@ -73,13 +78,13 @@ def eligible(heads, kv_gb):
     return [h for h in heads if h.session_id not in too_big], len(too_big)
 
 
-def arrivals(heads, rate_per_h, seed):
-    """Poisson arrival times over ARRIVAL_H, one segment each, sampled without replacement."""
+def arrivals(heads, rate_per_h, seed, arrival_h=ARRIVAL_H):
+    """Poisson arrival times over arrival_h hours, one segment each, sampled without replacement."""
     rng = random.Random(seed)
     pool = list(heads)
     rng.shuffle(pool)
     out, t = [], rng.expovariate(rate_per_h / 3600)
-    while t < ARRIVAL_H * 3600:
+    while t < arrival_h * 3600:
         if len(out) == len(pool):
             raise ValueError(f'segment pool exhausted at {len(pool)} arrivals')
         pool[len(out)].arrival = t
@@ -159,7 +164,8 @@ def run_job(job):
         heads, n_dropped = eligible(_heads[job['dataset']], job['kv_gb'])
         n = job['n_servers']
         heads = arrivals(heads, job['rate'] * n, job['seed'])
-        clock, perf, tier = Clock(), PerfModel('single-gpu', MODEL, 'tp1'), set()
+        clock, perf = Clock(), PerfModel('single-gpu', MODEL, 'tp1')
+        tier = CpuTier(clock)
         engines = [Engine(eid, clock, perf,
                           GreedyScheduler(clock, max_batch_tokens=MAX_BATCH_TOKENS, max_num_seqs=MAX_NUM_SEQS),
                           POLICIES['fcfs'](PagedKVCache(clock, BLOCK_SIZE, num_blocks=num_blocks(job['kv_gb']),

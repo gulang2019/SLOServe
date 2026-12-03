@@ -23,6 +23,7 @@ from .perf_model import PerfModel
 from .policies import POLICIES
 from .scheduler.greedy import GreedyScheduler
 from .struct import Clock
+from .copilot import load_copilot
 from .tracelab import load_tracelab
 
 # Fixed setup: Qwen2.5-7B bf16 on one A100 80GB, profiled in benchmark/profiling/ (README there).
@@ -39,18 +40,28 @@ UNLIMITED_GB = 2000.0
 DATASETS = {
     'codex': dict(provider='codex'),
     'claude_v0': dict(provider='claude'),
+    'copilot': dict(provider='copilot'),   # Azure GitHub Copilot 2026, 2026-06-01, Model A (copilot.py)
 }
 # One KV size, the A100 pool; N spans light load to a pool that is over 90% held (FCFS calibration).
-KV_GB = {'codex': [A100_KV_GB], 'claude_v0': [A100_KV_GB]}
+KV_GB = {'codex': [A100_KV_GB], 'claude_v0': [A100_KV_GB], 'copilot': [A100_KV_GB]}
 CONCURRENCY = [4, 8, 12, 16, 20, 24, 32, 48]
 SEEDS = [0, 1, 2]
 
 _heads = {}
 
 
+def load_workload(name, **overrides):
+    """(segment heads, LoadReport) of a DATASETS entry; overrides go to the loader (e.g. split_wait_s)."""
+    kw = {**DATASETS[name], **overrides}
+    if kw['provider'] == 'copilot':
+        kw.pop('provider')
+        return load_copilot(**kw)
+    return load_tracelab(**kw)
+
+
 def _init(datasets):
     for name in datasets:
-        _heads[name] = load_tracelab(**DATASETS[name])[0]
+        _heads[name] = load_workload(name)[0]
 
 
 def n_segments(concurrency):
@@ -67,7 +78,8 @@ def run_job(job):
     heads = heads[:n_segments(job['concurrency'])]
     clock = Clock()
     mem = PagedKVCache(clock, BLOCK_SIZE, num_blocks=int(job['kv_gb'] * 1e9 / (KV_BYTES_PER_TOKEN * BLOCK_SIZE)),
-                       kv_bytes_per_token=KV_BYTES_PER_TOKEN, c2g_bandwidth=C2G_BANDWIDTH)
+                       kv_bytes_per_token=KV_BYTES_PER_TOKEN, c2g_bandwidth=C2G_BANDWIDTH,
+                       cpu_miss_rate=job.get('cpu_miss_rate', 0.0), cpu_miss_seed=job['seed'])
     perf = PerfModel('single-gpu', MODEL, 'tp1')
     started = time.time()
     try:

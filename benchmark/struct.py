@@ -24,6 +24,7 @@ class Request:
     # rebuilt lazily by segment.spans(round_in_segment).
     next_gap_kind: str | None = None
     session_id: str | None = None
+    call_id: int | None = None # the index of the call in this turn
     segment: Any = field(default=None, repr=False, compare=False)
     round_in_segment: int = 0
 
